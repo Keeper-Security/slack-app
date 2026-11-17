@@ -20,6 +20,9 @@ from dataclasses import dataclass, field
 from .logger import logger
 from .utils import fix_service_url_for_docker
 
+WORKFLOW_MIN_POLLING_INTERVAL = 10
+"""Lowest allowed PAM workflow polling interval (seconds), to protect Commander."""
+
 
 @dataclass
 class SlackConfig:
@@ -69,6 +72,21 @@ class DeviceApprovalConfig:
     
     polling_interval_in_sec: int = 120
     """Polling interval in seconds (default: 120 = 2 minutes)"""
+
+
+@dataclass
+class WorkflowApprovalConfig:
+    """KeeperPAM Workflow approval polling configuration."""
+
+    enabled: bool = False
+    """Whether PAM workflow approval polling is enabled"""
+
+    polling_interval_in_sec: int = 120
+    """Polling interval in seconds (default: 120 = 2 minutes, minimum: 10)"""
+
+    service_account_email: Optional[str] = None
+    """Commander service account email, excluded from approver DMs. When not
+    set, it is resolved from Commander (``whoami``) at startup."""
 
 
 @dataclass
@@ -309,6 +327,34 @@ class Config:
             polling_interval_in_sec=device_data.get('polling_interval_in_sec', 120)
         )
     
+    @property
+    def workflow_approval(self) -> WorkflowApprovalConfig:
+        """
+        Get KeeperPAM Workflow approval polling configuration.
+        """
+        wf_data = self._data.get('workflow_approval', {}) or {}
+        enabled = wf_data.get('enabled', False)
+        if isinstance(enabled, str):
+            enabled = enabled.lower() in ('true', '1', 'yes')
+        try:
+            interval = int(wf_data.get('polling_interval_in_sec', 120))
+        except (ValueError, TypeError):
+            interval = 120
+        if interval < WORKFLOW_MIN_POLLING_INTERVAL:
+            if not getattr(self, '_warned_workflow_interval', False):
+                logger.warning(
+                    f"workflow_approval.polling_interval_in_sec={interval} is below "
+                    f"the minimum; using {WORKFLOW_MIN_POLLING_INTERVAL}s"
+                )
+                self._warned_workflow_interval = True
+            interval = WORKFLOW_MIN_POLLING_INTERVAL
+        service_account_email = str(wf_data.get('service_account_email') or '').strip() or None
+        return WorkflowApprovalConfig(
+            enabled=bool(enabled),
+            polling_interval_in_sec=interval,
+            service_account_email=service_account_email,
+        )
+
     @property
     def multichannel_approver(self) -> MultiChannelApproverConfig:
         """

@@ -2124,3 +2124,420 @@ def post_create_secret_notification(
         )
     except Exception as e:
         logger.error(f"Failed to post create secret notification: {e}")
+
+
+# ----------------------------------------------------------------------
+# KeeperPAM Workflow approval DMs
+# ----------------------------------------------------------------------
+
+PAM_WORKFLOW_DISABLED_TEXT = (
+    ":no_entry: *PAM workflow approvals are disabled.* Your administrator has "
+    "turned off PAM workflow approvals for this workspace. Please contact your "
+    "Keeper administrator."
+)
+
+
+def _pam_workflow_person(slack_id: Optional[str], email: Optional[str]) -> str:
+    """Slack mention when the user is known in Slack, otherwise the email."""
+    if slack_id:
+        return f"<@{slack_id}>"
+    return email or "Unknown"
+
+
+def _pam_workflow_time(iso_ts: Optional[str]) -> str:
+    from datetime import datetime
+    from .utils import format_slack_local_time
+    try:
+        return format_slack_local_time(datetime.fromisoformat(iso_ts))
+    except (TypeError, ValueError):
+        return format_timestamp()
+
+
+def build_pam_workflow_card(entry: Dict[str, Any], status: Optional[str] = None) -> List[Dict]:
+    """
+    Build the approver DM card for a PAM workflow request.
+
+    ``entry`` is the store entry for the request. With ``status``, the
+    Approve/Deny buttons are replaced by a status line.
+    """
+    from .utils import sanitize_slack_text
+
+    flow_uid = entry.get('flow_uid', '')
+    reason = sanitize_slack_text(str(entry.get('reason') or '')) or "_Not provided_"
+    ticket = sanitize_slack_text(str(entry.get('ticket') or '')) or "_Not provided_"
+
+    access_parts = []
+    if entry.get('access_duration'):
+        access_parts.append(str(entry['access_duration']))
+    if entry.get('timer_starts'):
+        access_parts.append(f"timer starts {str(entry['timer_starts']).lower()}")
+    access = " · ".join(access_parts) or "Per PAM policy"
+
+    approvals_needed = int(entry.get('approvals_needed') or 1)
+
+    blocks: List[Dict] = [
+        {
+            "type": "header",
+            "text": {"type": "plain_text", "text": "PAM Workflow Access Request", "emoji": True}
+        },
+        {
+            "type": "section",
+            "fields": [
+                {"type": "mrkdwn", "text": f"*Requester:*\n{_pam_workflow_person(entry.get('requester_slack_id'), entry.get('requester_email'))}"},
+                {"type": "mrkdwn", "text": f"*Resource:*\n{sanitize_slack_text(str(entry.get('record_name') or ''))}\n`{entry.get('record_uid', '')}`"},
+                {"type": "mrkdwn", "text": f"*Reason:*\n{reason}"},
+                {"type": "mrkdwn", "text": f"*Ticket:*\n{ticket}"},
+                {"type": "mrkdwn", "text": f"*Access:*\n{access}"},
+                {"type": "mrkdwn", "text": f"*Request ID:*\n`{flow_uid}`"},
+                {"type": "mrkdwn", "text": f"*Requested:*\n{_pam_workflow_time(entry.get('created_at'))}"},
+            ]
+        },
+    ]
+
+    notes = []
+    if entry.get('checkout_required'):
+        notes.append("Check-out required")
+    if entry.get('mfa_required'):
+        notes.append("MFA required")
+    if entry.get('escalated'):
+        notes.append("Escalated")
+    if notes:
+        blocks.append({
+            "type": "context",
+            "elements": [{"type": "mrkdwn", "text": " · ".join(notes)}]
+        })
+
+    if status:
+        blocks.append({"type": "divider"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*Status:* {status}"}
+        })
+        return blocks
+
+    action_value = json.dumps({"flow_uid": flow_uid})
+    deny_button = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": "Deny", "emoji": True},
+        "style": "danger",
+        "action_id": "deny_pam_workflow",
+        "value": action_value,
+    }
+
+    if approvals_needed > 1:
+        # Slack approvals are made by the service account, which Keeper counts
+        # as a single approver, so multi-approval requests are approved in the
+        # Vault under each approver's own account. Denying from Slack is safe.
+        blocks.append({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": (
+                    f":information_source: This request needs *{approvals_needed} approvals*. "
+                    "Approve it in the Keeper Vault so each approval is recorded under your "
+                    "own account. You can deny it from Slack."
+                ),
+            }]
+        })
+        elements = [deny_button]
+    else:
+        elements = [
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Approve", "emoji": True},
+                "style": "primary",
+                "action_id": "approve_pam_workflow",
+                "value": action_value,
+            },
+            deny_button,
+        ]
+
+    # Always offer the Vault, for approvers who prefer to decide there.
+    if entry.get('vault_link'):
+        elements.append({
+            "type": "button",
+            "text": {"type": "plain_text", "text": "Open in Keeper Vault", "emoji": True},
+            "action_id": "open_pam_workflow_vault",
+            "url": entry['vault_link'],
+        })
+
+    blocks.append({
+        "type": "actions",
+        "block_id": "pam_workflow_actions",
+        "elements": elements,
+    })
+    return blocks
+
+
+def post_pam_workflow_approval_dm(client, approver_user_id: str, entry: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """
+    DM the approval card to one approver.
+
+    Returns ``(channel, ts)`` so the card can be updated later, or
+    ``(None, None)`` if the DM could not be sent.
+    """
+    try:
+        dm_channel = client.conversations_open(users=[approver_user_id])["channel"]["id"]
+        response = client.chat_postMessage(
+            channel=dm_channel,
+            text=f"PAM workflow access request for {entry.get('record_name')} from {entry.get('requester_email')}",
+            blocks=build_pam_workflow_card(entry),
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        return dm_channel, response.get("ts")
+    except Exception as e:
+        logger.error(f"Failed to DM PAM workflow request {entry.get('flow_uid')} to {approver_user_id}: {e}")
+        return None, None
+
+
+def update_pam_workflow_cards(
+    client,
+    entry: Dict[str, Any],
+    status: Optional[str] = None,
+    only_user_id: Optional[str] = None,
+) -> None:
+    """
+    Re-render every approver's copy of the card (or one approver's copy with
+    ``only_user_id``). Without ``status`` the buttons stay active.
+    """
+    blocks = build_pam_workflow_card(entry, status=status)
+    fallback = status or f"PAM workflow access request for {entry.get('record_name')}"
+    for message in entry.get('approver_messages') or []:
+        if only_user_id and message.get('user_id') != only_user_id:
+            continue
+        try:
+            client.chat_update(
+                channel=message['channel'],
+                ts=message['ts'],
+                text=fallback,
+                blocks=blocks,
+            )
+        except Exception as e:
+            logger.warning(
+                f"Could not update PAM workflow card for {entry.get('flow_uid')} "
+                f"({message.get('user_id')}): {e}"
+            )
+
+
+# Same denial reasons as the Keeper Vault "Deny Request" dialog.
+PAM_WORKFLOW_DENY_REASONS = (
+    "Incomplete information",
+    "Policy violation",
+    "Non-business use",
+    "Further review needed",
+    "Other",
+)
+
+
+def build_pam_workflow_deny_reason(selected: Optional[str], details: Optional[str]) -> Optional[str]:
+    """
+    Combine the selected reason and the optional details into the reason
+    sent to Keeper and shown to the requester.
+    """
+    selected = (selected or "").strip() or None
+    details = " ".join((details or "").split()) or None
+    if selected == "Other" and details:
+        return details
+    if selected and details:
+        return f"{selected}: {details}"
+    return selected or details
+
+
+def build_pam_workflow_deny_modal(flow_uid: str, record_name: str) -> Dict[str, Any]:
+    """Modal asking the approver for an optional denial reason."""
+    from .utils import sanitize_slack_text
+    reason_options = [
+        {"text": {"type": "plain_text", "text": reason}, "value": reason}
+        for reason in PAM_WORKFLOW_DENY_REASONS
+    ]
+    return {
+        "type": "modal",
+        "callback_id": "pam_workflow_deny_modal_submit",
+        "private_metadata": json.dumps({"flow_uid": flow_uid}),
+        "title": {"type": "plain_text", "text": "Deny PAM Request"},
+        "submit": {"type": "plain_text", "text": "Deny"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"Deny access to *{sanitize_slack_text(record_name)}*?\n"
+                        "The requester will be notified that their request has been denied. "
+                        "You can include a reason for this decision.\n"
+                        f"Request ID: `{flow_uid}`"
+                    )
+                }
+            },
+            {
+                "type": "input",
+                "block_id": "deny_reason_select",
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Select a reason"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": "deny_reason_select_input",
+                    "placeholder": {"type": "plain_text", "text": "Select a reason"},
+                    "options": reason_options,
+                }
+            },
+            {
+                "type": "input",
+                "block_id": "deny_reason",
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Details"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "deny_reason_input",
+                    "multiline": True,
+                    "max_length": 500,
+                    "placeholder": {"type": "plain_text", "text": "Optional, shared with the requester"}
+                }
+            }
+        ]
+    }
+
+
+def build_pam_workflow_processing_modal(record_name: str) -> Dict[str, Any]:
+    """Loader shown in the deny modal while Commander processes the denial."""
+    from .utils import sanitize_slack_text
+    return {
+        "type": "modal",
+        "callback_id": "pam_workflow_processing_modal",
+        "title": {"type": "plain_text", "text": "Denying Request..."},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f":hourglass_flowing_sand: *Denying access to "
+                        f"{sanitize_slack_text(record_name)}. This may take a few seconds...*"
+                    ),
+                },
+            },
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": "_This usually takes a few seconds. Please don't close this window._",
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def build_pam_workflow_resolved_modal(
+    flow_uid: str,
+    record_name: str,
+    message: str,
+    title: str = "Request Already Resolved",
+    icon: str = ":information_source:",
+) -> Dict[str, Any]:
+    """
+    Result view for the deny modal (denied, failed, or already decided), so
+    the approver sees the outcome in place. Close only, no submit.
+    """
+    from .utils import sanitize_slack_text
+    return {
+        "type": "modal",
+        "title": {"type": "plain_text", "text": title[:24]},
+        "close": {"type": "plain_text", "text": "Close"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"{icon + ' ' if icon else ''}*{sanitize_slack_text(record_name)}*\n"
+                        f"{message}\n\nRequest ID: `{flow_uid}`"
+                    )
+                }
+            }
+        ]
+    }
+
+
+def _retry_pam_requester_lookup(client, entry: Dict[str, Any]) -> Optional[str]:
+    """
+    The requester was not matched to a Slack user when the request was first
+    DM'd (no match, or a temporary Slack error). Look them up again so the
+    result DM can still be sent, and save the match for later updates.
+    """
+    email = (entry.get('requester_email') or '').strip().lower()
+    if not email:
+        return None
+    try:
+        user_id = (client.users_lookupByEmail(email=email).get('user') or {}).get('id')
+    except Exception as e:
+        logger.debug(f"PAM workflow {entry.get('flow_uid')}: requester {email} still not found in Slack: {e}")
+        return None
+    if user_id:
+        from .pam_workflow_store import get_pam_workflow_store
+        get_pam_workflow_store().set_requester_slack_id(entry.get('flow_uid'), user_id)
+        logger.info(f"PAM workflow {entry.get('flow_uid')}: requester {email} matched to Slack user {user_id} on retry")
+    return user_id
+
+
+def send_pam_workflow_result_dm(
+    client,
+    entry: Dict[str, Any],
+    outcome: str,
+    reason: Optional[str] = None,
+    server_domain: str = DEFAULT_KEEPER_DOMAIN,
+) -> bool:
+    """
+    Notify the requester of the outcome: ``approved``, ``denied`` or
+    ``resolved_elsewhere``. Returns ``False`` if the requester is not in Slack.
+    """
+    from .utils import send_dm, sanitize_slack_text
+
+    requester_id = entry.get('requester_slack_id') or _retry_pam_requester_lookup(client, entry)
+    if not requester_id:
+        logger.info(
+            f"PAM workflow {entry.get('flow_uid')}: requester {entry.get('requester_email')} "
+            f"not found in Slack; not notified"
+        )
+        return False
+
+    record = sanitize_slack_text(str(entry.get('record_name') or entry.get('record_uid') or ''))
+    vault_link = _get_vault_deep_link("record", entry.get('record_uid', ''), server_domain)
+    request_line = f"*Request ID:* `{entry.get('flow_uid')}`"
+
+    if outcome == 'approved':
+        duration = f" (duration: {entry['access_duration']})" if entry.get('access_duration') else ""
+        lines = [
+            "*PAM Access Request Approved*",
+            "",
+            f"Your request for *{record}* has been approved. Access is available "
+            f"according to the applicable PAM policy{duration}.",
+        ]
+        if entry.get('checkout_required'):
+            lines.append("This record requires check-out: check it out in the Keeper Vault before use.")
+        lines += ["", request_line, f"<{vault_link}|Open in Keeper Vault>"]
+    elif outcome == 'denied':
+        lines = [
+            "*PAM Access Request Denied*",
+            "",
+            f"Your request for *{record}* has been denied.",
+        ]
+        if reason:
+            lines.append(f"*Reason:* {sanitize_slack_text(reason)}")
+        lines += ["", request_line]
+    else:
+        lines = [
+            "*PAM Access Request Updated*",
+            "",
+            f"Your request for *{record}* is no longer pending. It was resolved "
+            f"in Keeper (approved, denied or cancelled). Check the Keeper Vault for its status.",
+            "",
+            request_line,
+            f"<{vault_link}|Open in Keeper Vault>",
+        ]
+
+    return send_dm(client, requester_id, "\n".join(lines))

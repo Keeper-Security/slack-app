@@ -221,11 +221,15 @@ keeper:
 
 pedm:
   enabled: false
-  polling_interval: 120
+  polling_interval_in_sec: 120
 
 device_approval:
   enabled: false
-  polling_interval: 120
+  polling_interval_in_sec: 120
+
+workflow_approval:
+  enabled: false
+  polling_interval_in_sec: 120
 ```
 
 ### Step 3: Start Keeper Commander Service Mode
@@ -333,7 +337,7 @@ For local development, configure in `slack_config.yaml`:
 ```yaml
 pedm:
   enabled: true
-  polling_interval: 120
+  polling_interval_in_sec: 120
 ```
 
 The app will poll for pending PEDM requests and post them to the approvals channel.
@@ -358,10 +362,42 @@ For local development, configure in `slack_config.yaml`:
 ```yaml
 device_approval:
   enabled: true
-  polling_interval: 120
+  polling_interval_in_sec: 120
 ```
 
 The app will poll for pending device approval requests and post them to the approvals channel.
+
+---
+
+## KeeperPAM Workflow Approval
+
+Users request access to a PAM record in the **Keeper Vault** (Request Access), as they do today. The app picks up pending requests and sends a **direct message to each approver** configured on the record's workflow. Approvers can approve or deny from the DM, and the requester gets a DM with the outcome.
+
+For local development, configure in `slack_config.yaml`:
+
+```yaml
+workflow_approval:
+  enabled: true
+  polling_interval_in_sec: 120
+```
+
+### Requirements
+
+- **The Commander service account must be an approver** on each PAM record's workflow (it is by default). `pam workflow pending` only returns requests the service account can approve, and approvals/denials from Slack are made by the service account.
+- **Allowed commands:** `pam workflow pending`, `pam workflow read`, `pam workflow approve` and `pam workflow deny` must be allowed in Service Mode. `whoami` is used (optionally) to find the service account email; if it is not allowed, set `service_account_email` instead.
+- Approvers are matched to Slack users by email, so each approver's Keeper email must match their Slack profile email. Approvers without a matching Slack account are skipped and logged.
+
+### How it works
+
+- Approvers are read from `pam workflow pending --include-approvers`. Only **individual user approvers** are supported; team approvers are skipped. Escalation approvers are notified once the request is escalated.
+- Only approvers configured on the record can approve or deny, and a requester cannot act on their own request. The first decision is final, and every approver's DM is updated with the outcome.
+- Every approval DM has an *Open in Keeper Vault* button, for approvers who prefer to review and decide in the Vault.
+- Denying asks for a reason (the same options as the Keeper Vault, plus optional details), which is shared with the requester.
+- Requests approved, denied or cancelled directly in Keeper are detected on the next poll; the DMs are updated and the requester is notified.
+- State (which DMs were sent, and who decided) is kept in `~/.keeper/pam_workflow_state.json`, so approvers are not messaged again after a restart.
+- **Audit:** Keeper's audit log shows the service account as the approver. The app logs the Slack user who approved or denied each request.
+- **Multiple approvals:** for records that need more than one approval, approvers are notified in Slack but must **approve in the Keeper Vault** (the DM has an *Open in Keeper Vault* button). Slack approvals are made by the service account, which Keeper counts as a single approver, so allowing them would let one person count twice (once from Slack, once in the Vault). Denying from Slack is still available. Full multi-approval support from Slack needs Keeper to support approvals made on behalf of the verified Slack user.
+- When `enabled: false`, no requests are polled and Approve/Deny on existing DMs replies that PAM workflow approvals are disabled.
 
 ---
 
@@ -426,6 +462,8 @@ The setup command creates records containing:
 - `pedm_polling_interval` - PEDM polling interval in seconds
 - `device_approval_enabled` - Enable device approval polling (true/false)
 - `device_approval_polling_interval` - Device approval polling interval in seconds
+- `workflow_approval_enabled` - Enable PAM Workflow approval polling (true/false)
+- `workflow_approval_polling_interval` - PAM Workflow polling interval in seconds (minimum 10)
 
 ---
 

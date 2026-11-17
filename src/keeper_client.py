@@ -56,7 +56,10 @@ class KeeperClient:
         
         # Fetch and cache server domain
         self.server_domain = self._fetch_server_domain()
-    
+
+        # record_uid -> (fetched_at, parsed `pam workflow read` output)
+        self._pam_workflow_config_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
     def health_check(self) -> bool:
         """
         It Checks if Keeper Service Mode is accessible or not.
@@ -1093,7 +1096,8 @@ class KeeperClient:
 
         result_data = self._poll_for_result(request_id, max_wait=max_wait)
         if not result_data:
-            return None, {'success': False, 'error': "Command timed out or failed"}
+            # The command was accepted, so it may still complete in Commander.
+            return None, {'success': False, 'error': "Command timed out or failed", 'timed_out': True}
 
         return result_data, None
 
@@ -2431,3 +2435,278 @@ class KeeperClient:
         except Exception as e:
             logger.error(f"Exception denying device: {e}")
             return {'success': False, 'error': str(e)}
+
+    # ------------------------------------------------------------------
+    # KeeperPAM Workflow
+    # ------------------------------------------------------------------
+
+    # Text Commander returns when a flow was already approved/denied/cancelled.
+    _PAM_WORKFLOW_ALREADY_PROCESSED_HINTS = (
+        'not found',
+        'does not exist',
+        'already',
+        'no longer pending',
+        'not pending',
+        # "The flow needs to have AC_APPROVAL condition to be approved or
+        # denied. Current conditions are []": the approval step is finished.
+        'ac_approval condition',
+    )
+
+    _PAM_WORKFLOW_CONFIG_TTL_SEC = 300
+
+    # Commander runs commands one at a time, so approve/deny can queue behind
+    # the background ``pam workflow pending`` poll.
+    _PAM_WORKFLOW_ACTION_WAIT_SEC = 60
+
+    @staticmethod
+    def _positional_uid(uid: str) -> str:
+        """
+        Quote a UID used as the last, positional argument of a Commander command.
+
+        Keeper UIDs can start with ``-``, which Commander's argument parser
+        would read as an option (the command then fails with a usage error).
+        ``--`` marks the end of the options, so such UIDs are passed after it.
+        """
+        quoted = shlex.quote(uid)
+        return f"-- {quoted}" if uid.startswith('-') else quoted
+
+    @staticmethod
+    def _command_output_text(result_data: Dict[str, Any]) -> str:
+        """Return the text output of a Commander result (``message`` may be a str or a list)."""
+        message = result_data.get('message') if result_data else None
+        if isinstance(message, list):
+            return '\n'.join(str(m) for m in message)
+        return str(message or '')
+
+    @staticmethod
+    def _normalize_pam_approvers(raw_approvers: Any, flow_uid: str) -> List[Dict[str, Any]]:
+        """
+        Normalize the ``approvers`` list of a ``pam workflow pending
+        --include-approvers`` entry to ``[{'email', 'escalation'}]``.
+
+        Only individual (``type: user``) approvers are supported; other
+        entries are logged and skipped.
+        """
+        approvers: List[Dict[str, Any]] = []
+        seen = set()
+        for item in raw_approvers or []:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get('type') or '').strip().lower()
+            email = str(item.get('email') or '').strip().lower()
+            if kind != 'user' or '@' not in email:
+                logger.warning(f"PAM workflow {flow_uid}: unsupported approver entry skipped: {item}")
+                continue
+            if email in seen:
+                continue
+            seen.add(email)
+            approvers.append({'email': email, 'escalation': bool(item.get('escalation', False))})
+        return approvers
+
+    @classmethod
+    def _normalize_pam_request(cls, raw: Dict[str, Any]) -> Dict[str, Any]:
+        """Map a ``pam workflow pending`` entry to the fields the app uses."""
+        flow_uid = str(raw.get('flow_uid') or '').strip()
+        try:
+            approvals_needed = max(int(raw.get('approvals_needed') or 1), 1)
+        except (TypeError, ValueError):
+            approvals_needed = 1
+        try:
+            approvals_received = int(raw.get('approvals_received') or 0)
+        except (TypeError, ValueError):
+            approvals_received = 0
+        return {
+            'flow_uid': flow_uid,
+            'requested_by': str(raw.get('requested_by') or '').strip(),
+            'record_uid': str(raw.get('record_uid') or '').strip(),
+            'record_name': raw.get('record_name') or raw.get('record_uid') or 'Unknown record',
+            'reason': raw.get('reason'),
+            'ticket': raw.get('ticket'),
+            'duration': raw.get('duration'),
+            'started_on': raw.get('started_on'),
+            'expires_on': raw.get('expires_on'),
+            'escalated': bool(raw.get('escalated', False)),
+            'approvals_needed': approvals_needed,
+            'approvals_received': approvals_received,
+            'approvers': cls._normalize_pam_approvers(raw.get('approvers'), flow_uid),
+        }
+
+    def get_pending_pam_workflow_requests(self) -> Optional[List[Dict[str, Any]]]:
+        """
+        Get pending PAM workflow requests, including each request's approvers
+        (``pam workflow pending --include-approvers --format=json``).
+
+        Returns ``None`` on API failure/timeout and ``[]`` when nothing is
+        pending, so the poller can tell the two apart.
+        """
+        try:
+            result_data, error = self._submit_and_poll(
+                "pam workflow pending --include-approvers --format=json", max_wait=30
+            )
+            if error:
+                logger.error(f"PAM workflow pending failed: {error.get('error')}")
+                return None
+            if result_data.get('status') != 'success':
+                error_msg = result_data.get('error') or result_data.get('message') or 'Unknown error'
+                logger.error(f"PAM workflow pending failed: {error_msg}")
+                return None
+
+            data = result_data.get('data')
+            if data is None:
+                return []
+            if isinstance(data, dict):
+                data = data.get('requests') or []
+            if not isinstance(data, list):
+                logger.error(f"Unexpected PAM workflow pending data type: {type(data)}")
+                return None
+
+            requests_list = [
+                self._normalize_pam_request(item)
+                for item in data
+                if isinstance(item, dict) and item.get('flow_uid')
+            ]
+            logger.debug(f"Retrieved {len(requests_list)} pending PAM workflow request(s)")
+            return requests_list
+        except Exception as e:
+            logger.error(f"Exception fetching PAM workflow requests: {e}", exc_info=True)
+            return None
+
+    @staticmethod
+    def _parse_pam_workflow_read(text: str) -> Dict[str, Any]:
+        """
+        Parse the text output of ``pam workflow read <record_uid>``.
+
+        Only individual approvers (``N. User: <email>``) are supported; other
+        approver lines are logged and skipped.
+        """
+        def _value(label: str) -> Optional[str]:
+            match = re.search(rf'^\s*{re.escape(label)}\s*:\s*(.+?)\s*$', text, re.MULTILINE | re.IGNORECASE)
+            return match.group(1) if match else None
+
+        def _yes(label: str) -> bool:
+            return (_value(label) or '').strip().lower() == 'yes'
+
+        approvers: List[str] = []
+        in_approvers = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if re.match(r'^Approvers\s*\(\d+\)\s*:', stripped, re.IGNORECASE):
+                in_approvers = True
+                continue
+            if not in_approvers:
+                continue
+            if not stripped:
+                continue
+            item = re.match(r'^\d+\.\s*(\w+)\s*:\s*(.+)$', stripped)
+            if not item:
+                # End of the approvers section
+                in_approvers = False
+                continue
+            kind, value = item.group(1).lower(), item.group(2).strip()
+            if kind == 'user' and '@' in value:
+                approvers.append(value.lower())
+            else:
+                logger.warning(f"PAM workflow: unsupported approver entry skipped: {stripped}")
+
+        try:
+            approvals_needed = int(_value('Approvals needed') or 1)
+        except ValueError:
+            approvals_needed = 1
+
+        return {
+            'record_name': _value('Record'),
+            'approvals_needed': max(approvals_needed, 1),
+            'checkout_required': _yes('Check-in/out required'),
+            'access_duration': _value('Access duration'),
+            'timer_starts': _value('Timer starts'),
+            'reason_required': _yes('Reason required'),
+            'ticket_required': _yes('Ticket required'),
+            'mfa_required': _yes('MFA required'),
+            'approvers': approvers,
+        }
+
+    def get_pam_workflow_config(self, record_uid: str, use_cache: bool = True) -> Optional[Dict[str, Any]]:
+        """
+        Get a record's workflow configuration (approvers, approvals needed,
+        access duration) from ``pam workflow read``. Cached per record.
+        """
+        import time
+
+        cache = self._pam_workflow_config_cache
+        cached = cache.get(record_uid)
+        if use_cache and cached and time.time() - cached[0] < self._PAM_WORKFLOW_CONFIG_TTL_SEC:
+            return cached[1]
+
+        try:
+            result_data, error = self._submit_and_poll(
+                f"pam workflow read {self._positional_uid(record_uid)}", max_wait=20
+            )
+            if error:
+                logger.error(f"PAM workflow read failed for {record_uid}: {error.get('error')}")
+                return None
+            if result_data.get('status') != 'success':
+                error_msg = result_data.get('error') or result_data.get('message') or 'Unknown error'
+                logger.error(f"PAM workflow read failed for {record_uid}: {error_msg}")
+                return None
+
+            text = self._command_output_text(result_data)
+            wf_config = self._parse_pam_workflow_read(text)
+            cache[record_uid] = (time.time(), wf_config)
+            return wf_config
+        except Exception as e:
+            logger.error(f"Exception reading PAM workflow config for {record_uid}: {e}", exc_info=True)
+            return None
+
+    def get_service_account_email(self) -> Optional[str]:
+        """Resolve the Commander login email via ``whoami`` (best effort)."""
+        try:
+            result_data, error = self._submit_and_poll("whoami", max_wait=10)
+            if error or not result_data or result_data.get('status') != 'success':
+                return None
+            text = self._command_output_text(result_data)
+            match = re.search(r'^\s*User\s*:\s*(\S+@\S+)\s*$', text, re.MULTILINE | re.IGNORECASE)
+            return match.group(1).lower() if match else None
+        except Exception as e:
+            logger.debug(f"Could not resolve service account email: {e}")
+            return None
+
+    def _pam_workflow_action(self, command: str, flow_uid: str, action: str) -> Dict[str, Any]:
+        """
+        Run a ``pam workflow approve/deny`` command and normalize the result.
+
+        ``timed_out`` means Commander accepted the command but did not answer
+        in time: it may still have been applied, so callers must not treat it
+        as a failure.
+        """
+        try:
+            result_data, error = self._submit_and_poll(command, max_wait=self._PAM_WORKFLOW_ACTION_WAIT_SEC)
+            if error:
+                if error.get('timed_out'):
+                    logger.warning(f"PAM workflow {action} for {flow_uid} not confirmed in time; awaiting confirmation")
+                return error
+            if result_data.get('status') == 'success':
+                logger.ok(f"PAM workflow request {flow_uid} {action}")
+                return {'success': True}
+
+            error_msg = self._sanitize_commander_error(
+                result_data.get('error') or result_data.get('message') or 'Unknown error'
+            )
+            if any(hint in error_msg.lower() for hint in self._PAM_WORKFLOW_ALREADY_PROCESSED_HINTS):
+                return {'success': False, 'error': error_msg, 'already_processed': True}
+            return {'success': False, 'error': error_msg}
+        except Exception as e:
+            logger.error(f"Exception running PAM workflow {action} for {flow_uid}: {e}")
+            return {'success': False, 'error': str(e)}
+
+    def approve_pam_workflow_request(self, flow_uid: str) -> Dict[str, Any]:
+        """Approve a PAM workflow request (``pam workflow approve``)."""
+        command = f"pam workflow approve --format=json {self._positional_uid(flow_uid)}"
+        return self._pam_workflow_action(command, flow_uid, "approved")
+
+    def deny_pam_workflow_request(self, flow_uid: str, reason: Optional[str] = None) -> Dict[str, Any]:
+        """Deny a PAM workflow request (``pam workflow deny``), with an optional reason."""
+        command = "pam workflow deny --format=json"
+        if reason:
+            command += f" -r {shlex.quote(reason)}"
+        command += f" {self._positional_uid(flow_uid)}"
+        return self._pam_workflow_action(command, flow_uid, "denied")

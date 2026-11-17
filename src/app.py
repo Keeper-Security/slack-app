@@ -43,6 +43,12 @@ from .handlers.device_approvals import (
     handle_approve_device,
     handle_deny_device,
 )
+from .handlers.pam_workflow_approvals import (
+    handle_approve_pam_workflow,
+    handle_deny_pam_workflow,
+    handle_pam_workflow_deny_submit,
+    pam_workflow_deny_ack_view,
+)
 from .app_home import AppHomeHandler
 
 
@@ -175,7 +181,19 @@ class KeeperSlackApp:
         )
         device_status = "enabled" if self.config.device_approval.enabled else "disabled"
         logger.ok(f"Cloud SSO Device Approval poller initialized ({device_status}, interval: {self.config.device_approval.polling_interval_in_sec}s)")
-        
+
+        # Initialize KeeperPAM Workflow approval poller
+        from .background.pam_workflow_poller import PAMWorkflowPoller
+        workflow_cfg = self.config.workflow_approval
+        self.pam_workflow_poller = PAMWorkflowPoller(
+            slack_client=self.slack_app.client,
+            keeper_client=self.keeper_client,
+            config=self.config,
+            interval=workflow_cfg.polling_interval_in_sec
+        )
+        workflow_status = "enabled" if workflow_cfg.enabled else "disabled"
+        logger.ok(f"PAM Workflow approval poller initialized ({workflow_status}, interval: {workflow_cfg.polling_interval_in_sec}s)")
+
         # Initialize App Home handler
         self.app_home_handler = AppHomeHandler(self.config, self.keeper_client)
         self._register_app_home_events()
@@ -240,7 +258,24 @@ class KeeperSlackApp:
         def action_deny_device(ack, body, client):
             ack()
             handle_deny_device(body, client, self.config, self.keeper_client)
-        
+
+        # PAM Workflow approval buttons (approver DMs)
+        @self.slack_app.action("approve_pam_workflow")
+        def action_approve_pam_workflow(ack, body, client):
+            ack()
+            handle_approve_pam_workflow(body, client, self.config, self.keeper_client)
+
+        @self.slack_app.action("deny_pam_workflow")
+        def action_deny_pam_workflow(ack, body, client):
+            ack()
+            handle_deny_pam_workflow(body, client, self.config, self.keeper_client)
+
+        # "Open in Keeper Vault" link button (multi-approval requests): Slack
+        # opens the URL itself; the click still has to be acknowledged.
+        @self.slack_app.action("open_pam_workflow_vault")
+        def action_open_pam_workflow_vault(ack):
+            ack()
+
         # Search buttons
         @self.slack_app.action("search_records")
         def action_search_records(ack, body, client):
@@ -563,6 +598,25 @@ class KeeperSlackApp:
                 import traceback
                 traceback.print_exc()
         
+        # PAM Workflow deny-reason modal: ack at once with a loader
+        @self.slack_app.view("pam_workflow_deny_modal_submit")
+        def view_pam_workflow_deny_submit(ack, body, client):
+            try:
+                ack_view, proceed = pam_workflow_deny_ack_view(body)
+            except Exception as e:
+                logger.error(f"Error checking PAM workflow request state: {e}", exc_info=True)
+                ack_view, proceed = None, True
+            if ack_view:
+                ack(response_action="update", view=ack_view)
+            else:
+                ack()
+            if not proceed:
+                return
+            try:
+                handle_pam_workflow_deny_submit(body, client, self.config, self.keeper_client)
+            except Exception as e:
+                logger.error(f"Error processing PAM workflow deny: {e}", exc_info=True)
+
         # Command input modals (when user runs command without arguments)
         @self.slack_app.view("request_record_modal_submit")
         def view_request_record_submit(ack, body, client):
@@ -648,7 +702,16 @@ class KeeperSlackApp:
                 logger.warning(f"Could not start Cloud SSO Device Approval poller: {e}")
         else:
             logger.info("Cloud SSO Device Approval polling is disabled (set device_approval.enabled=true in config to enable)")
-        
+
+        # Start PAM Workflow approval poller in background (if enabled in config)
+        if self.config.workflow_approval.enabled:
+            try:
+                self.pam_workflow_poller.start()
+            except Exception as e:
+                logger.warning(f"Could not start PAM Workflow approval poller: {e}")
+        else:
+            logger.info("PAM Workflow approval polling is disabled (set workflow_approval.enabled=true in config to enable)")
+
         try:
             self.socket_handler.start()
         except KeyboardInterrupt:

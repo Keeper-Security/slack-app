@@ -505,6 +505,7 @@ def fetch_credentials_from_ksm(
                 slack_config = {}
                 pedm_config = {}
                 device_approval_config = {}
+                workflow_approval_config = {}
                 # Multi-channel approver routing is structured (enabled + a
                 # teams[] list), so it lives in the slack record's notes JSON
                 # rather than a flat field. Local dev reads it from
@@ -524,6 +525,10 @@ def fetch_credentials_from_ksm(
                 # Extract Device Approval config
                 device_enabled = _extract_field_value(secret, 'device_approval_enabled')
                 device_interval = _extract_field_value(secret, 'device_approval_polling_interval')
+
+                # Extract PAM Workflow approval config
+                workflow_enabled = _extract_field_value(secret, 'workflow_approval_enabled')
+                workflow_interval = _extract_field_value(secret, 'workflow_approval_polling_interval')
 
                 # Multi-channel approver (new KSM shape written by slack-app-setup):
                 #   multi_channel_approvers_enabled : bool
@@ -558,6 +563,11 @@ def fetch_credentials_from_ksm(
                                 device_enabled = notes_json['device_approval_enabled']
                             if 'device_approval_polling_interval' in notes_json:
                                 device_interval = notes_json['device_approval_polling_interval']
+                            # PAM Workflow approval config
+                            if 'workflow_approval_enabled' in notes_json:
+                                workflow_enabled = notes_json['workflow_approval_enabled']
+                            if 'workflow_approval_polling_interval' in notes_json:
+                                workflow_interval = notes_json['workflow_approval_polling_interval']
                             # Multi-channel approver routing (enabled + teams[])
                             if 'multichannel_approver' in notes_json:
                                 multichannel_config = notes_json['multichannel_approver']
@@ -633,7 +643,19 @@ def fetch_credentials_from_ksm(
                         device_approval_config['polling_interval_in_sec'] = int(device_interval)
                     except (ValueError, TypeError):
                         device_approval_config['polling_interval_in_sec'] = 120  # Default
-                
+
+                # Set PAM Workflow approval values
+                if workflow_enabled is not None:
+                    if isinstance(workflow_enabled, str):
+                        workflow_approval_config['enabled'] = workflow_enabled.lower() in ('true', '1', 'yes')
+                    else:
+                        workflow_approval_config['enabled'] = bool(workflow_enabled)
+                if workflow_interval:
+                    try:
+                        workflow_approval_config['polling_interval_in_sec'] = int(workflow_interval)
+                    except (ValueError, TypeError):
+                        workflow_approval_config['polling_interval_in_sec'] = 120  # Default
+
                 if slack_config:
                     config_data['slack'] = slack_config
                     required_slack_fields = ['app_token', 'bot_token', 'signing_secret', 'approvals_channel_id']
@@ -646,6 +668,8 @@ def fetch_credentials_from_ksm(
                     config_data['pedm'] = pedm_config
                 if device_approval_config:
                     config_data['device_approval'] = device_approval_config
+                if workflow_approval_config:
+                    config_data['workflow_approval'] = workflow_approval_config
                 # Normalize the new KSM shape (multi_channel_approvers_enabled +
                 # approvals_teams[]) into the internal `multichannel_approver`
                 # structure the rest of the app already understands. This takes
