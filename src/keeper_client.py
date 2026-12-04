@@ -2441,15 +2441,22 @@ class KeeperClient:
     # ------------------------------------------------------------------
 
     # Text Commander returns when a flow was already approved/denied/cancelled.
+    # Errors that clearly mean the flow can no longer be approved/denied.
     _PAM_WORKFLOW_ALREADY_PROCESSED_HINTS = (
-        'not found',
-        'does not exist',
-        'already',
         'no longer pending',
         'not pending',
         # "The flow needs to have AC_APPROVAL condition to be approved or
         # denied. Current conditions are []": the approval step is finished.
         'ac_approval condition',
+    )
+
+    # Vaguer errors that usually mean the same, but could also be unrelated
+    # (e.g. "record not found"). Callers must not treat the request as
+    # resolved on these alone; the poller confirms against the pending list.
+    _PAM_WORKFLOW_MAYBE_PROCESSED_HINTS = (
+        'not found',
+        'does not exist',
+        'already',
     )
 
     _PAM_WORKFLOW_CONFIG_TTL_SEC = 300
@@ -2691,8 +2698,11 @@ class KeeperClient:
             error_msg = self._sanitize_commander_error(
                 result_data.get('error') or result_data.get('message') or 'Unknown error'
             )
-            if any(hint in error_msg.lower() for hint in self._PAM_WORKFLOW_ALREADY_PROCESSED_HINTS):
+            lowered = error_msg.lower()
+            if any(hint in lowered for hint in self._PAM_WORKFLOW_ALREADY_PROCESSED_HINTS):
                 return {'success': False, 'error': error_msg, 'already_processed': True}
+            if any(hint in lowered for hint in self._PAM_WORKFLOW_MAYBE_PROCESSED_HINTS):
+                return {'success': False, 'error': error_msg, 'maybe_processed': True}
             return {'success': False, 'error': error_msg}
         except Exception as e:
             logger.error(f"Exception running PAM workflow {action} for {flow_uid}: {e}")
@@ -2707,6 +2717,7 @@ class KeeperClient:
         """Deny a PAM workflow request (``pam workflow deny``), with an optional reason."""
         command = "pam workflow deny --format=json"
         if reason:
-            command += f" -r {shlex.quote(reason)}"
+            # Attached form (-r<value>) so a reason starting with "-" is not read as an option
+            command += f" -r{shlex.quote(reason)}"
         command += f" {self._positional_uid(flow_uid)}"
         return self._pam_workflow_action(command, flow_uid, "denied")

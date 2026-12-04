@@ -2139,9 +2139,10 @@ PAM_WORKFLOW_DISABLED_TEXT = (
 
 def _pam_workflow_person(slack_id: Optional[str], email: Optional[str]) -> str:
     """Slack mention when the user is known in Slack, otherwise the email."""
+    from .utils import sanitize_slack_text
     if slack_id:
         return f"<@{slack_id}>"
-    return email or "Unknown"
+    return sanitize_slack_text(str(email)) if email else "Unknown"
 
 
 def _pam_workflow_time(iso_ts: Optional[str]) -> str:
@@ -2151,6 +2152,20 @@ def _pam_workflow_time(iso_ts: Optional[str]) -> str:
         return format_slack_local_time(datetime.fromisoformat(iso_ts))
     except (TypeError, ValueError):
         return format_timestamp()
+
+
+# Slack rejects the whole message if a section field exceeds 2000 characters,
+# so user-entered text (reason, ticket, record name) is capped on the card.
+PAM_CARD_TEXT_LIMIT = 300
+
+
+def _pam_card_text(value: Any) -> str:
+    """Sanitized text for a card field, shortened to ``PAM_CARD_TEXT_LIMIT``."""
+    from .utils import sanitize_slack_text
+    text = str(value or '').strip()
+    if len(text) > PAM_CARD_TEXT_LIMIT:
+        text = text[:PAM_CARD_TEXT_LIMIT].rstrip() + '…'
+    return sanitize_slack_text(text)
 
 
 def build_pam_workflow_card(entry: Dict[str, Any], status: Optional[str] = None) -> List[Dict]:
@@ -2163,8 +2178,8 @@ def build_pam_workflow_card(entry: Dict[str, Any], status: Optional[str] = None)
     from .utils import sanitize_slack_text
 
     flow_uid = entry.get('flow_uid', '')
-    reason = sanitize_slack_text(str(entry.get('reason') or '')) or "_Not provided_"
-    ticket = sanitize_slack_text(str(entry.get('ticket') or '')) or "_Not provided_"
+    reason = _pam_card_text(entry.get('reason')) or "_Not provided_"
+    ticket = _pam_card_text(entry.get('ticket')) or "_Not provided_"
 
     access_parts = []
     if entry.get('access_duration'):
@@ -2184,7 +2199,7 @@ def build_pam_workflow_card(entry: Dict[str, Any], status: Optional[str] = None)
             "type": "section",
             "fields": [
                 {"type": "mrkdwn", "text": f"*Requester:*\n{_pam_workflow_person(entry.get('requester_slack_id'), entry.get('requester_email'))}"},
-                {"type": "mrkdwn", "text": f"*Resource:*\n{sanitize_slack_text(str(entry.get('record_name') or ''))}\n`{entry.get('record_uid', '')}`"},
+                {"type": "mrkdwn", "text": f"*Resource:*\n{_pam_card_text(entry.get('record_name'))}\n`{entry.get('record_uid', '')}`"},
                 {"type": "mrkdwn", "text": f"*Reason:*\n{reason}"},
                 {"type": "mrkdwn", "text": f"*Ticket:*\n{ticket}"},
                 {"type": "mrkdwn", "text": f"*Access:*\n{access}"},
@@ -2280,7 +2295,10 @@ def post_pam_workflow_approval_dm(client, approver_user_id: str, entry: Dict[str
         dm_channel = client.conversations_open(users=[approver_user_id])["channel"]["id"]
         response = client.chat_postMessage(
             channel=dm_channel,
-            text=f"PAM workflow access request for {entry.get('record_name')} from {entry.get('requester_email')}",
+            text=(
+                f"PAM workflow access request for {_pam_card_text(entry.get('record_name'))} "
+                f"from {_pam_card_text(entry.get('requester_email'))}"
+            ),
             blocks=build_pam_workflow_card(entry),
             unfurl_links=False,
             unfurl_media=False,
@@ -2302,7 +2320,7 @@ def update_pam_workflow_cards(
     ``only_user_id``). Without ``status`` the buttons stay active.
     """
     blocks = build_pam_workflow_card(entry, status=status)
-    fallback = status or f"PAM workflow access request for {entry.get('record_name')}"
+    fallback = status or f"PAM workflow access request for {_pam_card_text(entry.get('record_name'))}"
     for message in entry.get('approver_messages') or []:
         if only_user_id and message.get('user_id') != only_user_id:
             continue
@@ -2469,14 +2487,9 @@ def _retry_pam_requester_lookup(client, entry: Dict[str, Any]) -> Optional[str]:
     DM'd (no match, or a temporary Slack error). Look them up again so the
     result DM can still be sent, and save the match for later updates.
     """
+    from .background.pam_workflow_poller import lookup_slack_user_id
     email = (entry.get('requester_email') or '').strip().lower()
-    if not email:
-        return None
-    try:
-        user_id = (client.users_lookupByEmail(email=email).get('user') or {}).get('id')
-    except Exception as e:
-        logger.debug(f"PAM workflow {entry.get('flow_uid')}: requester {email} still not found in Slack: {e}")
-        return None
+    user_id = lookup_slack_user_id(client, email)
     if user_id:
         from .pam_workflow_store import get_pam_workflow_store
         get_pam_workflow_store().set_requester_slack_id(entry.get('flow_uid'), user_id)

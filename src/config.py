@@ -84,10 +84,6 @@ class WorkflowApprovalConfig:
     polling_interval_in_sec: int = 120
     """Polling interval in seconds (default: 120 = 2 minutes, minimum: 10)"""
 
-    service_account_email: Optional[str] = None
-    """Commander service account email, excluded from approver DMs. When not
-    set, it is resolved from Commander (``whoami``) at startup."""
-
 
 @dataclass
 class MultiChannelApproverConfig:
@@ -348,11 +344,9 @@ class Config:
                 )
                 self._warned_workflow_interval = True
             interval = WORKFLOW_MIN_POLLING_INTERVAL
-        service_account_email = str(wf_data.get('service_account_email') or '').strip() or None
         return WorkflowApprovalConfig(
             enabled=bool(enabled),
             polling_interval_in_sec=interval,
-            service_account_email=service_account_email,
         )
 
     @property

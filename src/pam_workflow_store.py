@@ -29,6 +29,29 @@ from .logger import logger
 
 DEFAULT_STATE_PATH = Path.home() / '.keeper' / 'pam_workflow_state.json'
 
+STATE_PATH_ENV = 'PAM_WORKFLOW_STATE_PATH'
+"""Overrides the state file location (e.g. a dedicated mounted volume)."""
+
+DOCKER_LOGS_DIR = Path('/app/logs')
+"""Mounted from the host (``./logs:/app/logs``) by the compose file that
+Commander's ``slack-app-setup`` generates, so it survives container updates.
+The container's home directory does not."""
+
+
+def _state_path() -> Path:
+    """
+    Where to keep the state file:
+    1. ``PAM_WORKFLOW_STATE_PATH``, if set;
+    2. in Docker, ``/app/logs/state/`` (its own folder, apart from the log files);
+    3. otherwise ``~/.keeper/`` (local runs).
+    """
+    override = (os.environ.get(STATE_PATH_ENV) or '').strip()
+    if override:
+        return Path(override).expanduser()
+    if DOCKER_LOGS_DIR.is_dir():
+        return DOCKER_LOGS_DIR / 'state' / 'pam_workflow_state.json'
+    return DEFAULT_STATE_PATH
+
 STATUS_PENDING = 'pending'
 STATUS_APPROVED = 'approved'
 STATUS_DENIED = 'denied'
@@ -47,9 +70,10 @@ class PAMWorkflowStore:
     """Thread-safe JSON file store, keyed by ``flow_uid``."""
 
     def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else DEFAULT_STATE_PATH
+        self.path = Path(path) if path else _state_path()
         self._lock = threading.Lock()
         self._entries: Dict[str, Dict[str, Any]] = self._load()
+        logger.info(f"PAM workflow state file: {self.path} ({len(self._entries)} tracked request(s))")
 
     # -- persistence --------------------------------------------------
 
@@ -154,6 +178,24 @@ class PAMWorkflowStore:
             self._save()
             return True
 
+    def mark_resolved_elsewhere(self, flow_uid: str) -> bool:
+        """
+        Replace the caller's in-flight Slack decision with "resolved in Keeper"
+        in one step, so no other approver can claim the request in between.
+        Returns ``False`` if it was already marked.
+        """
+        with self._lock:
+            entry = self._entries.get(flow_uid)
+            if entry is None or entry.get('status') == STATUS_RESOLVED_ELSEWHERE:
+                return False
+            entry['status'] = STATUS_RESOLVED_ELSEWHERE
+            for key in ('awaiting_confirmation', 'decision_reason'):
+                entry.pop(key, None)
+            entry['decided_by'] = None
+            entry['decided_at'] = _now_iso()
+            self._save()
+            return True
+
     def rollback_decision(self, flow_uid: str) -> None:
         """Undo ``mark_decided`` when the Commander call failed."""
         with self._lock:
@@ -164,6 +206,22 @@ class PAMWorkflowStore:
             for key in ('decided_by', 'decided_at', 'awaiting_confirmation', 'decision_reason'):
                 entry.pop(key, None)
             self._save()
+
+    def set_approvers(self, flow_uid: str, approvers: List[str]) -> bool:
+        """
+        Replace the approvers allowed to act on a pending request (kept in
+        step with Keeper on each poll). Returns ``True`` if the list changed.
+        """
+        with self._lock:
+            entry = self._entries.get(flow_uid)
+            if entry is None or entry.get('status') != STATUS_PENDING:
+                return False
+            if sorted(entry.get('approvers') or []) == sorted(approvers):
+                return False
+            entry['approvers'] = list(approvers)
+            entry['updated_at'] = _now_iso()
+            self._save()
+            return True
 
     def set_requester_slack_id(self, flow_uid: str, user_id: str) -> None:
         """Save a requester Slack match found after the request was first DM'd."""

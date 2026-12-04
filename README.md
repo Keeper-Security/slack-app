@@ -384,7 +384,7 @@ workflow_approval:
 ### Requirements
 
 - **The Commander service account must be an approver** on each PAM record's workflow (it is by default). `pam workflow pending` only returns requests the service account can approve, and approvals/denials from Slack are made by the service account.
-- **Allowed commands:** `pam workflow pending`, `pam workflow read`, `pam workflow approve` and `pam workflow deny` must be allowed in Service Mode. `whoami` is used (optionally) to find the service account email; if it is not allowed, set `service_account_email` instead.
+- **Allowed commands:** `pam workflow pending`, `pam workflow read`, `pam workflow approve` and `pam workflow deny` must be allowed in Service Mode, along with `whoami`, which the app uses to find the service account email so the service account is never sent approver DMs.
 - Approvers are matched to Slack users by email, so each approver's Keeper email must match their Slack profile email. Approvers without a matching Slack account are skipped and logged.
 
 ### How it works
@@ -394,7 +394,10 @@ workflow_approval:
 - Every approval DM has an *Open in Keeper Vault* button, for approvers who prefer to review and decide in the Vault.
 - Denying asks for a reason (the same options as the Keeper Vault, plus optional details), which is shared with the requester.
 - Requests approved, denied or cancelled directly in Keeper are detected on the next poll; the DMs are updated and the requester is notified.
-- State (which DMs were sent, and who decided) is kept in `~/.keeper/pam_workflow_state.json`, so approvers are not messaged again after a restart.
+- State (which DMs were sent, and who decided) is kept in a JSON file, so approvers are not messaged again after a restart or container update:
+  - **Docker:** `/app/logs/state/pam_workflow_state.json`, which is on the `./logs` volume, so it is stored on the host at `./logs/state/`.
+  - **Local:** `~/.keeper/pam_workflow_state.json`.
+  - Set `PAM_WORKFLOW_STATE_PATH` to use a different location (for example, a dedicated volume).
 - **Audit:** Keeper's audit log shows the service account as the approver. The app logs the Slack user who approved or denied each request.
 - **Multiple approvals:** for records that need more than one approval, approvers are notified in Slack but must **approve in the Keeper Vault** (the DM has an *Open in Keeper Vault* button). Slack approvals are made by the service account, which Keeper counts as a single approver, so allowing them would let one person count twice (once from Slack, once in the Vault). Denying from Slack is still available. Full multi-approval support from Slack needs Keeper to support approvals made on behalf of the verified Slack user.
 - When `enabled: false`, no requests are polled and Approve/Deny on existing DMs replies that PAM workflow approvals are disabled.

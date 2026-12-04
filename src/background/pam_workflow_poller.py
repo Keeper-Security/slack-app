@@ -15,7 +15,7 @@
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from ..logger import logger
 from ..views import _get_vault_deep_link
@@ -69,16 +69,16 @@ class PAMWorkflowPoller:
             logger.warning("PAM workflow poller already running")
             return
 
-        self.service_account_email = (
-            self.config.workflow_approval.service_account_email
-            or self.keeper_client.get_service_account_email()
-        )
+        # The service account is an approver on every workflow; it is found via
+        # `whoami` and excluded from approver DMs and from Slack authorization.
+        email = self.keeper_client.get_service_account_email()
+        self.service_account_email = email.strip().lower() if email else None
         if self.service_account_email:
             logger.info(f"PAM workflow: service account {self.service_account_email} excluded from approver DMs")
         else:
             logger.warning(
-                "PAM workflow: could not resolve the service account email; set "
-                "workflow_approval.service_account_email to exclude it from approver DMs"
+                "PAM workflow: could not resolve the service account email via `whoami`; "
+                "make sure `whoami` is an allowed Service Mode command"
             )
 
         self.running = True
@@ -125,25 +125,115 @@ class PAMWorkflowPoller:
 
         current = {req['flow_uid']: req for req in pending}
 
+        # Each request is handled on its own: one bad entry must not stop the
+        # poller (three failed polls in a row would stop it until a restart).
         for flow_uid, request in current.items():
-            entry = self.store.get(flow_uid)
-            if entry and entry.get('awaiting_confirmation'):
-                self._check_awaiting(entry)
-                continue
-            if entry and (entry.get('approver_messages') or entry.get('status') != STATUS_PENDING):
-                continue
-            if entry and time.time() - entry.get('last_notify_attempt', 0) < NOTIFY_RETRY_SEC:
-                continue
             try:
-                self._notify_approvers(request)
+                self._check_pending_request(flow_uid, request)
             except Exception as e:
-                logger.error(f"Failed to notify approvers for PAM workflow request {flow_uid}: {e}", exc_info=True)
+                logger.error(f"PAM workflow {flow_uid}: error while processing pending request: {e}", exc_info=True)
 
         for flow_uid in self.store.flow_uids():
             if flow_uid not in current:
-                self._resolve_outside_slack(flow_uid)
+                try:
+                    self._resolve_outside_slack(flow_uid)
+                except Exception as e:
+                    logger.error(f"PAM workflow {flow_uid}: error while syncing resolved request: {e}", exc_info=True)
 
         self.store.prune(current.keys())
+
+    def _check_pending_request(self, flow_uid: str, request: Dict):
+        entry = self.store.get(flow_uid)
+        if entry and entry.get('awaiting_confirmation'):
+            self._check_awaiting(entry)
+        elif entry and (entry.get('approver_messages') or entry.get('status') != STATUS_PENDING):
+            self._refresh_approvers(entry, request)
+        elif entry and time.time() - entry.get('last_notify_attempt', 0) < NOTIFY_RETRY_SEC:
+            return
+        else:
+            self._notify_approvers(request)
+
+    def _eligible_approvers(self, request: Dict) -> List[str]:
+        """
+        Approver emails who may act on the request in Slack: the requester and
+        the service account are excluded, and escalation approvers only count
+        once the request has escalated.
+        """
+        excluded = {str(request.get('requested_by') or '').lower()}
+        if self.service_account_email:
+            excluded.add(self.service_account_email)
+        return [
+            a['email'] for a in request.get('approvers', [])
+            if a['email'] not in excluded and (not a.get('escalation') or request.get('escalated'))
+        ]
+
+    def _refresh_approvers(self, entry: Dict, request: Dict):
+        """
+        Keep who may approve/deny in Slack in step with Keeper, so an approver
+        removed in Keeper loses access on the next poll. Slack approvals run as
+        the service account, so Keeper itself would not block them.
+        """
+        if entry.get('status') != STATUS_PENDING:
+            return
+        flow_uid = entry['flow_uid']
+
+        # The request escalated after the first DMs: show it on the cards.
+        escalated_now = bool(request.get('escalated')) and not entry.get('escalated')
+        if escalated_now:
+            entry = self.store.upsert(flow_uid, escalated=True)
+            from ..views import update_pam_workflow_cards
+            update_pam_workflow_cards(self.slack_client, entry)
+            logger.info(f"PAM workflow {flow_uid}: request escalated")
+
+        approvers = self._eligible_approvers(request)
+        if not approvers:
+            # An empty list is more likely a glitch than every approver being
+            # removed; keep the current list rather than lock everyone out.
+            logger.debug(f"PAM workflow {flow_uid}: Keeper returned no approvers; keeping current list")
+            return
+        previous = set(entry.get('approvers') or [])
+        changed = self.store.set_approvers(flow_uid, approvers)
+        if changed:
+            removed = sorted(previous - set(approvers))
+            added = sorted(set(approvers) - previous)
+            logger.info(
+                f"PAM workflow {flow_uid}: approvers updated from Keeper"
+                + (f"; removed {', '.join(removed)}" if removed else "")
+                + (f"; added {', '.join(added)}" if added else "")
+            )
+
+        # DM approvers who have no card yet: escalation approvers, approvers
+        # added in Keeper, or whose first DM failed. Retries are throttled.
+        retry_due = time.time() - entry.get('last_notify_attempt', 0) >= NOTIFY_RETRY_SEC
+        if changed or escalated_now or retry_due:
+            self._dm_missing_approvers(flow_uid)
+
+    def _dm_missing_approvers(self, flow_uid: str):
+        entry = self.store.upsert(flow_uid, last_notify_attempt=time.time())
+        have_card = {m.get('user_id') for m in entry.get('approver_messages') or []}
+        missing = []
+        for email in entry.get('approvers') or []:
+            user_id = lookup_slack_user_id(self.slack_client, email, self._slack_ids)
+            if user_id and user_id not in have_card:
+                missing.append(email)
+        if missing:
+            sent = self._dm_approvers(flow_uid, entry, missing)
+            logger.info(f"PAM workflow {flow_uid}: sent to {sent}/{len(missing)} approver(s) without a card")
+
+    def _dm_approvers(self, flow_uid: str, entry: Dict, emails: List[str]) -> int:
+        """DM the approval card to each email's Slack user. Returns the number sent."""
+        from ..views import post_pam_workflow_approval_dm
+        sent = 0
+        for email in emails:
+            user_id = lookup_slack_user_id(self.slack_client, email, self._slack_ids)
+            if not user_id:
+                logger.warning(f"PAM workflow {flow_uid}: approver {email} has no Slack account; skipped")
+                continue
+            channel, ts = post_pam_workflow_approval_dm(self.slack_client, user_id, entry)
+            if channel and ts:
+                self.store.add_message(flow_uid, user_id, channel, ts)
+                sent += 1
+        return sent
 
     def _notify_approvers(self, request: Dict):
         """Store the request and DM each of its individual approvers."""
@@ -156,14 +246,7 @@ class PAMWorkflowPoller:
                            f"continuing without access details")
 
         requester_email = request['requested_by'].lower()
-        excluded = {requester_email}
-        if self.service_account_email:
-            excluded.add(self.service_account_email)
-        # Escalation approvers are only notified once the request has escalated.
-        approvers = [
-            a['email'] for a in request.get('approvers', [])
-            if a['email'] not in excluded and (not a.get('escalation') or request.get('escalated'))
-        ]
+        approvers = self._eligible_approvers(request)
 
         entry = self.store.upsert(
             flow_uid,
@@ -188,18 +271,7 @@ class PAMWorkflowPoller:
             logger.warning(f"PAM workflow {flow_uid}: no individual approvers to notify for {request['record_name']}")
             return
 
-        sent = 0
-        for email in approvers:
-            user_id = lookup_slack_user_id(self.slack_client, email, self._slack_ids)
-            if not user_id:
-                logger.warning(f"PAM workflow {flow_uid}: approver {email} has no Slack account; skipped")
-                continue
-            from ..views import post_pam_workflow_approval_dm
-            channel, ts = post_pam_workflow_approval_dm(self.slack_client, user_id, entry)
-            if channel and ts:
-                self.store.add_message(flow_uid, user_id, channel, ts)
-                sent += 1
-
+        sent = self._dm_approvers(flow_uid, entry, approvers)
         if sent:
             logger.info(
                 f"PAM workflow {flow_uid}: request from {requester_email} for "

@@ -40,13 +40,34 @@ def _now_text() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 
+def _request_context(entry: Dict[str, Any]) -> str:
+    """One line naming the request, so a reply is clear even far below its card."""
+    from ..views import _pam_workflow_time
+    record = sanitize_slack_text(str(entry.get('record_name') or entry.get('record_uid') or 'PAM access request'))
+    return (
+        f"*{record}* · Request ID `{entry.get('flow_uid', '')}` · "
+        f"requested {_pam_workflow_time(entry.get('created_at'))}"
+    )
+
+
 def _ephemeral(client, body: Dict[str, Any], text: str) -> None:
-    """Reply only to the clicking user, in the DM the card lives in."""
+    """
+    Reply only to the clicking user, in the DM the card lives in. The reply
+    names the request, because it appears at the bottom of the DM, which may
+    be far from the (older) card that was clicked.
+    """
     user_id = body["user"]["id"]
     channel_id = (
         (body.get("channel") or {}).get("id")
         or (body.get("container") or {}).get("channel_id")
     )
+    try:
+        flow_uid = json.loads(body["actions"][0]["value"])["flow_uid"]
+        entry = get_pam_workflow_store().get(flow_uid)
+    except (KeyError, IndexError, TypeError, ValueError):
+        entry = None
+    if entry:
+        text = f"{_request_context(entry)}\n{text}"
     try:
         if channel_id:
             client.chat_postEphemeral(channel=channel_id, user=user_id, text=text)
@@ -131,6 +152,48 @@ def rollback_awaiting_decision(client, flow_uid: str) -> None:
 ALREADY_PROCESSED_TEXT = (
     ":warning: This request was already processed in Keeper, so it can no longer be approved or denied."
 )
+
+
+def _maybe_processed_text(action: str, result: Dict[str, Any]) -> str:
+    error = sanitize_slack_text(str(result.get('error') or 'Unknown error'))
+    return (
+        f":warning: The {action} was not applied. Keeper reported: {error}\n"
+        "If the request was already processed in Keeper, this card will update shortly; "
+        "otherwise, please try again."
+    )
+
+
+def _undo_decision(client, flow_uid: str) -> None:
+    """The Commander call did not apply: release the decision and restore the buttons."""
+    store = get_pam_workflow_store()
+    store.rollback_decision(flow_uid)
+    entry = store.get(flow_uid)
+    if entry:
+        update_pam_workflow_cards(client, entry)
+
+
+def _final_card_status(entry: Dict[str, Any]) -> str:
+    """Card status line for a decided request, from what the store recorded."""
+    try:
+        when = datetime.fromisoformat(entry['decided_at']).strftime('%Y-%m-%d %H:%M UTC')
+    except (KeyError, TypeError, ValueError):
+        when = _now_text()
+    by = entry.get('decided_by')
+    if entry.get('status') == STATUS_APPROVED and by:
+        return f"Approved by <@{by}> · {when}"
+    if entry.get('status') == STATUS_DENIED and by:
+        return f"Denied by <@{by}> · {when}"
+    return f"Resolved in Keeper (approved, denied or cancelled outside Slack) · {when}"
+
+
+def _refresh_stale_card(client, entry: Dict[str, Any], user_id: str) -> None:
+    """
+    The user clicked a card whose request was already decided (its card was
+    not updated, e.g. an older DM). Show the final status on their card so
+    the buttons go away.
+    """
+    if entry.get('status') in FINAL_STATUSES and not entry.get('awaiting_confirmation'):
+        update_pam_workflow_cards(client, entry, status=_final_card_status(entry), only_user_id=user_id)
 
 
 def _decided_text(entry: Dict[str, Any]) -> str:
@@ -232,8 +295,7 @@ def _finish(client, keeper_client, flow_uid: str, card_status: str, outcome: str
 def _resolved_elsewhere(client, keeper_client, flow_uid: str) -> None:
     """Commander says the flow is no longer actionable: it was resolved in Keeper."""
     store = get_pam_workflow_store()
-    store.rollback_decision(flow_uid)
-    if store.mark_decided(flow_uid, STATUS_RESOLVED_ELSEWHERE, None):
+    if store.mark_resolved_elsewhere(flow_uid):
         _finish(
             client, keeper_client, flow_uid,
             card_status=f"Resolved in Keeper (outside Slack) · {_now_text()}",
@@ -258,6 +320,7 @@ def handle_approve_pam_workflow(body: Dict[str, Any], client, config, keeper_cli
         _ephemeral(client, body, error)
         return
     if entry.get('status') in FINAL_STATUSES:
+        _refresh_stale_card(client, entry, approver_id)
         _ephemeral(client, body, _decided_text(entry))
         return
 
@@ -270,7 +333,10 @@ def handle_approve_pam_workflow(body: Dict[str, Any], client, config, keeper_cli
         return
 
     if not store.mark_decided(flow_uid, STATUS_APPROVED, approver_id):
-        _ephemeral(client, body, _decided_text(store.get(flow_uid) or {}))
+        latest = store.get(flow_uid) or {}
+        if latest:
+            _refresh_stale_card(client, latest, approver_id)
+        _ephemeral(client, body, _decided_text(latest))
         return
 
     _show_processing(client, flow_uid, approver_id, "Approving")
@@ -286,10 +352,12 @@ def handle_approve_pam_workflow(body: Dict[str, Any], client, config, keeper_cli
     elif result.get('already_processed'):
         _resolved_elsewhere(client, keeper_client, flow_uid)
         _ephemeral(client, body, ALREADY_PROCESSED_TEXT)
+    elif result.get('maybe_processed'):
+        _undo_decision(client, flow_uid)
+        _ephemeral(client, body, _maybe_processed_text("approval", result))
     else:
-        store.rollback_decision(flow_uid)
-        update_pam_workflow_cards(client, store.get(flow_uid))  # restore the buttons
-        _ephemeral(client, body, f":warning: Approval failed: {result.get('error', 'Unknown error')}")
+        _undo_decision(client, flow_uid)
+        _ephemeral(client, body, f":warning: Approval failed: {sanitize_slack_text(str(result.get('error') or 'Unknown error'))}")
 
 
 def handle_deny_pam_workflow(body: Dict[str, Any], client, config, keeper_client):
@@ -319,6 +387,7 @@ def handle_deny_pam_workflow(body: Dict[str, Any], client, config, keeper_client
     if error:
         _ephemeral(client, body, error)
     elif entry.get('status') in FINAL_STATUSES:
+        _refresh_stale_card(client, entry, body["user"]["id"])
         _ephemeral(client, body, _decided_text(entry))
     else:
         _ephemeral(client, body, ":warning: Could not open the deny dialog. Please try again.")
@@ -397,7 +466,9 @@ def handle_pam_workflow_deny_submit(body: Dict[str, Any], client, config, keeper
     elif result.get('already_processed'):
         _resolved_elsewhere(client, keeper_client, flow_uid)
         show("Request Already Resolved", ALREADY_PROCESSED_TEXT, icon="")
+    elif result.get('maybe_processed'):
+        _undo_decision(client, flow_uid)
+        show("Deny Not Applied", _maybe_processed_text("denial", result), icon="")
     else:
-        store.rollback_decision(flow_uid)
-        update_pam_workflow_cards(client, store.get(flow_uid))  # restore the buttons
-        show("Deny Failed", f"{result.get('error', 'Unknown error')}\nThe request is still pending; please try again.")
+        _undo_decision(client, flow_uid)
+        show("Deny Failed", f"{sanitize_slack_text(str(result.get('error') or 'Unknown error'))}\nThe request is still pending; please try again.")
