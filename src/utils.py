@@ -136,16 +136,25 @@ def is_running_in_docker() -> bool:
     return False
 
 
+def is_running_in_kubernetes() -> bool:
+    """
+    Check if the application is running inside a Kubernetes pod.
+    """
+    return bool(os.environ.get('KUBERNETES_SERVICE_HOST')) or os.path.exists(
+        '/var/run/secrets/kubernetes.io/serviceaccount'
+    )
+
+
 def fix_service_url_for_docker(service_url: str) -> str:
     """
-    Replace localhost with 'commander' service name in Docker environments.
+    Replace localhost with 'commander-slack' service name in Docker/Kubernetes environments.
     This ensures Docker containers can communicate with each other.
     """
     if not service_url:
         return service_url
     
-    # Only apply fix if running in Docker
-    if not is_running_in_docker():
+    # Only apply fix if running in Docker or Kubernetes
+    if not (is_running_in_docker() or is_running_in_kubernetes()):
         return service_url
     
     # Check if localhost or 127.0.0.1 is in the URL
