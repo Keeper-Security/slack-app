@@ -30,7 +30,7 @@ from .models import (
 from .config import KeeperConfig
 from .logger import logger
 from .utils import is_pam_record_type, format_slack_local_time, parse_duration_to_seconds
-from .commander_errors import log_submit_warning, submit_error
+from .commander_errors import command_verb, log_submit_warning, submit_error
 
 
 class KeeperClient:
@@ -1084,7 +1084,7 @@ class KeeperClient:
             return None, {'success': False, 'error': f"Network error: {e}"}
 
         if response.status_code != 202:
-            log_submit_warning(response.status_code, command.split(' ', 1)[0])
+            log_submit_warning(response.status_code, command_verb(command))
             return None, submit_error(response.status_code)
 
         request_id = response.json().get('request_id')

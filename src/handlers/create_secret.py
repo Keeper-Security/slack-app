@@ -145,7 +145,7 @@ def handle_create_secret_submit(ack, body: Dict[str, Any], client, config, keepe
     view_id = body["view"]["id"]
     
     logger.info(
-        f"User {user_id} creating record '{title}' in folder {target_folder_uid} "
+        f"User {user_id} creating a record in folder {target_folder_uid} "
         f"(is_nsf={target_is_nsf})"
     )
     

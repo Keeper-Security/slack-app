@@ -3,6 +3,7 @@
 Shared Commander Service Mode error helpers.
 """
 
+import re
 from typing import Any, Dict, Optional
 
 from .logger import logger
@@ -49,6 +50,20 @@ def submit_error(status_code: int) -> Dict[str, Any]:
         "error_code": COMMANDER_SUBMIT_FAILED,
         "error": f"Failed to submit command: HTTP {status_code}",
     }
+
+
+_COMMAND_VERB = re.compile(r"[a-z][a-z0-9-]{0,40}")
+
+
+def command_verb(command: Optional[str]) -> str:
+    """
+    Return only the Commander command name (e.g. "record-add") for logging.
+
+    The rest of a command line can hold record field values such as passwords, so it is
+    never logged.
+    """
+    verb = (command or "").strip().split(" ", 1)[0]
+    return verb if _COMMAND_VERB.fullmatch(verb) else "command"
 
 
 def log_submit_warning(status_code: int, command_name: Optional[str] = None) -> None:
