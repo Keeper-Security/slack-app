@@ -1,5 +1,5 @@
 # Keeper Slack App Dockerfile
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 # Set working directory
 WORKDIR /app
@@ -9,11 +9,6 @@ ENV HOME=/home/slack \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
 
 # Create a non-root runtime user
 RUN groupadd --gid 1000 slack && \

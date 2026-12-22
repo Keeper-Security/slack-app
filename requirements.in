@@ -1,0 +1,7 @@
+slack-bolt>=1.31.2
+slack-sdk>=3.53.0
+requests>=2.34.2
+PyYAML>=6.0.5
+keeper-secrets-manager-core>=18.0.0
+# Not used directly: a floor for the CVE fixes in 2.8.1 (requests depends on it).
+urllib3>=2.8.1

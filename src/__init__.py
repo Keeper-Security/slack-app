@@ -21,4 +21,4 @@ approvals directly from Slack.
 from .app import KeeperSlackApp
 
 __all__ = ['KeeperSlackApp']
-__version__ = '1.0.0'
+__version__ = '2.1.0'
